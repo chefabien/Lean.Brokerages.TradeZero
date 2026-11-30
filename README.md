@@ -66,7 +66,17 @@ Other fields: `available_cash`, `exposure`, `initial_margin`, `intraday_margin`,
 - The same object is also available as `TradeZeroBrokerageModel().account`.
 - `self.shortable(symbol, -qty)` is always True: the brokerage decides when the order arrives, because a hard-to-borrow short may be possible through a locate. Use `TradeZeroLocates.is_easy_to_borrow(symbol)` and `TradeZeroLocates.get_available(symbol)` for an exact check (see *Locates*).
 
-Lean's cash is set to `accountValue − Σ position market value`, so short-sale proceeds count as cash and Lean's total portfolio value equals TradeZero's account value. TradeZero's `availableCash` does not credit short proceeds.
+### Lean's cash
+
+At connect, Lean's cash is set to `accountValue − Σ position market value`, so short-sale proceeds count as cash and Lean's total portfolio value equals TradeZero's account value. TradeZero's `availableCash` does not credit short proceeds.
+
+From the end of warm-up, each new `accountValue` (every `tradezero-poll-account-ms`) is brought into Lean: the cash is adjusted so that `Portfolio.TotalPortfolioValue` equals it. This replaces Lean's daily cash sync (07:45 ET).
+
+- Lean then sizes orders with the account value TradeZero's API reports, **right or wrong**. Paper's is wrong at times, mostly overnight and early pre-market (stale previous closes, positions missing from `/pnl`).
+- Between two polls, the portfolio value moves with Lean's own prices.
+- The cash absorbs what the two sides disagree on (prices, fees, deposits): `Portfolio.Cash` is no longer the account's cash.
+- Not brought in, with one `NavSyncSkipped` warning until the next good value: an account value that is not positive, or more than 10% away from Lean's portfolio value (a large deposit or withdrawal needs a restart).
+- The first adjustment of a run, and those above 0.1%, are logged (`nav sync`).
 
 ## Locates (hard-to-borrow shorts)
 
