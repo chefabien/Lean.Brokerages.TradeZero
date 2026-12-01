@@ -26,6 +26,10 @@ namespace QuantConnect.Brokerages.TradeZero
         // wrong. Comparing totals needs neither positions nor prices, and an opening fill one side has and the other
         // not yet hardly changes it.
         //
+        // Except at night, when it is wrong every time (TradeZeroNavHours): Lean then keeps its own value, and a start
+        // takes the last trusted one, saved on disk (TradeZeroNavStore), for its cash and, after warm-up, for its
+        // portfolio value (Lean's price of a holding can differ from TradeZero's).
+        //
         // Lean calls the hook on the algorithm thread at each step, before the scheduled events and the data, never
         // during warm-up nor in the 10 s after a fill. It must not block: it uses the account value already polled.
 
@@ -36,38 +40,118 @@ namespace QuantConnect.Brokerages.TradeZero
         /// <summary>Changes above this fraction of Lean's portfolio value are logged</summary>
         internal const decimal NavSyncLoggedChange = 0.001m;
 
+        /// <summary>The time of the account values (tests)</summary>
+        internal Func<DateTime> UtcNow { get; set; } = () => DateTime.UtcNow;
+        /// <summary>The last trusted account value, on disk</summary>
+        internal TradeZeroNavStore NavStore { get; set; } = new();
+
         private DateTime _navSyncedPnlUtc;
-        private bool _navSynced;
+        private DateTime _navSyncLoggedSessionUtc;
         private bool _navSyncSkipReported;
+        // the saved value a start outside the trusted time uses, until Lean's portfolio value equals it
+        private decimal? _startNav;
 
         /// <summary>
-        /// Whether a new account value is waiting to be brought into Lean. Replaces Lean's daily sync.
+        /// Whether an account value is waiting to be brought into Lean. Replaces Lean's daily sync.
         /// </summary>
         public override bool ShouldPerformCashSync(DateTime currentTimeUtc)
         {
-            return IsConnected && IsNavSyncDue(_account, currentTimeUtc);
+            return IsConnected && (IsNavSyncDue(_account, currentTimeUtc) || IsStartNavDue(currentTimeUtc));
         }
 
         /// <summary>
-        /// Adjusts Lean's cash so that its portfolio value equals TradeZero's account value
+        /// Adjusts Lean's cash so that its portfolio value equals TradeZero's account value, or the saved one at a start
+        /// outside the trusted time
         /// </summary>
         /// <returns>Always true: Lean stops the algorithm after five failures in a row</returns>
         public override bool PerformCashSync(IAlgorithm algorithm, DateTime currentTimeUtc, Func<TimeSpan> getTimeSinceLastFill)
         {
-            SyncNav(algorithm, _account);
+            // one snapshot: a poll may replace it meanwhile, with a value that is not trusted
+            var account = _account;
+            if (IsNavSyncDue(account, currentTimeUtc))
+            {
+                SyncNav(algorithm, account);
+            }
+            else if (IsStartNavDue(currentTimeUtc))
+            {
+                var value = _startNav.Value;
+                _startNav = null;
+                BringIntoLean(algorithm, value, "saved", alwaysLog: true);
+            }
             return true;
         }
 
         internal bool IsNavSyncDue(TradeZeroAccount account, DateTime utcNow)
         {
-            return account.PnlUpdatedUtc > _navSyncedPnlUtc && utcNow - account.PnlUpdatedUtc <= NavSyncMaxAge;
+            return account.PnlUpdatedUtc > _navSyncedPnlUtc && utcNow - account.PnlUpdatedUtc <= NavSyncMaxAge
+                && TradeZeroNavHours.IsTrusted(account.PnlUpdatedUtc);
+        }
+
+        private bool IsStartNavDue(DateTime utcNow)
+        {
+            // in the trusted time, the next account value is better
+            return _startNav != null && !TradeZeroNavHours.IsTrusted(utcNow);
+        }
+
+        /// <summary>
+        /// The account value Lean starts with: TradeZero's, or the saved one when TradeZero's cannot be trusted
+        /// </summary>
+        private decimal StartingAccountValue(decimal apiValue, out string source)
+        {
+            var now = UtcNow();
+            _startNav = null;
+            source = "TradeZero";
+            if (TradeZeroNavHours.IsTrusted(now))
+            {
+                return apiValue;
+            }
+            if (!NavStore.Enabled)
+            {
+                Log.Trace("TradeZeroBrokerage: no /Storage: the account value TradeZero reports now, which may be wrong, is used until 04:15 ET");
+                return apiValue;
+            }
+            if (!NavStore.TryLoad(_accountId, TradeZeroNavHours.LastSessionStartUtc(now), out var saved, out var savedUtc, out var reason))
+            {
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "NavUnverified", string.Format(CultureInfo.InvariantCulture,
+                    "No usable saved account value ({0}): TradeZero's, {1:0.00}, is used until the next 04:15 ET of a trading day. It may be wrong outside trading hours.",
+                    reason, apiValue)));
+                return apiValue;
+            }
+            Log.Trace(string.Format(CultureInfo.InvariantCulture,
+                "TradeZeroBrokerage: starting with the account value saved at {0:yyyy-MM-dd HH:mm:ss} UTC, {1:0.00} (TradeZero reports {2:0.00}, not trusted now)",
+                savedUtc, saved, apiValue));
+            source = "saved";
+            _startNav = saved;
+            return saved;
+        }
+
+        /// <summary>
+        /// Saves an account value read at this time, if it can be trusted. Never throws: it runs in the polling.
+        /// </summary>
+        private void SaveNav(decimal value, DateTime utc)
+        {
+            if (value > 0 && TradeZeroNavHours.IsTrusted(utc))
+            {
+                NavStore.Save(_accountId, value, utc);
+            }
         }
 
         internal void SyncNav(IAlgorithm algorithm, TradeZeroAccount account)
         {
             _navSyncedPnlUtc = account.PnlUpdatedUtc;
+            _startNav = null;
 
-            var value = account.AccountValue;
+            // the first of each session is logged
+            var session = TradeZeroNavHours.LastSessionStartUtc(account.PnlUpdatedUtc);
+            if (BringIntoLean(algorithm, account.AccountValue, "TradeZero", alwaysLog: session != _navSyncLoggedSessionUtc))
+            {
+                _navSyncLoggedSessionUtc = session;
+            }
+        }
+
+        /// <returns>False when the value is refused</returns>
+        private bool BringIntoLean(IAlgorithm algorithm, decimal value, string source, bool alwaysLog)
+        {
             var leanValue = algorithm.Portfolio.TotalPortfolioValue;
             var delta = value - leanValue;
             // a field missing from the reply reads as 0
@@ -79,11 +163,11 @@ namespace QuantConnect.Brokerages.TradeZero
                 if (!_navSyncSkipReported)
                 {
                     _navSyncSkipReported = true;
-                    _apiLogger.LogEvent("lean", "nav sync skipped", new { accountValue = value, leanValue, reason = refusal });
+                    _apiLogger.LogEvent("lean", "nav sync skipped", new { accountValue = value, source, leanValue, reason = refusal });
                     OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "NavSyncSkipped", string.Format(CultureInfo.InvariantCulture,
-                        "TradeZero's account value {0:0.00} not brought into Lean, whose portfolio value is {1:0.00}: {2}.", value, leanValue, refusal)));
+                        "Account value {0:0.00} ({3}) not brought into Lean, whose portfolio value is {1:0.00}: {2}.", value, leanValue, refusal, source)));
                 }
-                return;
+                return false;
             }
             _navSyncSkipReported = false;
 
@@ -92,13 +176,14 @@ namespace QuantConnect.Brokerages.TradeZero
                 // added, not set: a fill may be applied meanwhile, on the callback thread
                 algorithm.Portfolio.CashBook[Currencies.USD].AddAmount(delta);
             }
-            if (!_navSynced || Math.Abs(delta) > NavSyncLoggedChange * Math.Abs(leanValue))
+            if (alwaysLog || Math.Abs(delta) > NavSyncLoggedChange * Math.Abs(leanValue))
             {
-                _apiLogger.LogEvent("lean", "nav sync", new { accountValue = value, leanValue, delta });
+                _apiLogger.LogEvent("lean", "nav sync", new { accountValue = value, source, leanValue, delta });
                 Log.Trace(string.Format(CultureInfo.InvariantCulture,
-                    "TradeZeroBrokerage: nav sync: portfolio value {0:0.00} -> {1:0.00} (cash {2:+0.00;-0.00;0.00})", leanValue, value, delta));
+                    "TradeZeroBrokerage: nav sync: portfolio value {0:0.00} -> {1:0.00} (cash {2:+0.00;-0.00;0.00}){3}", leanValue, value, delta,
+                    source == "TradeZero" ? "" : $" ({source} value)"));
             }
-            _navSynced = true;
+            return true;
         }
     }
 }

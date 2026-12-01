@@ -152,8 +152,9 @@ namespace QuantConnect.Brokerages.TradeZero
                 _route = ResolveRoute(accountType);
 
                 var now = DateTime.UtcNow;
+                var navTime = UtcNow();
                 var pnl = _client.GetPnl(_accountId);
-                _account = TradeZeroAccount.Empty().WithAccount(detail, now).WithPnl(pnl, now);
+                _account = TradeZeroAccount.Empty().WithAccount(detail, navTime).WithPnl(pnl, navTime);
                 if (pnl.AllowedLeverage > 0 && pnl.AllowedLeverage < _settings.IntradayLeverage)
                 {
                     OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "LeverageMismatch",
@@ -292,8 +293,9 @@ namespace QuantConnect.Brokerages.TradeZero
             var pnl = _client.GetPnl(_accountId);
             var positions = _client.GetPositions(_accountId);
             UpdatePnlSnapshot(pnl);
-            var cash = ComputeLeanCash(pnl, positions);
-            _apiLogger.LogEvent("lean", "cash balance", new { accountValue = pnl.AccountValue, cash });
+            var value = StartingAccountValue(pnl.AccountValue, out var source);
+            var cash = ComputeLeanCash(value, pnl, positions);
+            _apiLogger.LogEvent("lean", "cash balance", new { accountValue = pnl.AccountValue, usedValue = value, source, cash });
             return new List<CashAmount> { new(cash, Currencies.USD) };
         }
 
@@ -335,10 +337,10 @@ namespace QuantConnect.Brokerages.TradeZero
         /// <summary>
         /// Lean cash = account value - Σ signed position market value
         /// </summary>
-        internal static decimal ComputeLeanCash(TzPnl pnl, IEnumerable<TzPosition> positions)
+        internal static decimal ComputeLeanCash(decimal accountValue, TzPnl pnl, IEnumerable<TzPosition> positions)
         {
             var marketValue = positions.Where(p => p.SignedShares != 0).Sum(p => p.SignedShares * MarkPrice(p, pnl));
-            return pnl.AccountValue - marketValue;
+            return accountValue - marketValue;
         }
 
         /// <summary>
@@ -368,7 +370,7 @@ namespace QuantConnect.Brokerages.TradeZero
 
         private void UpdatePnlSnapshot(TzPnl pnl)
         {
-            _account = _account.WithPnl(pnl, DateTime.UtcNow);
+            _account = _account.WithPnl(pnl, UtcNow());
             if (_connected)
             {
                 TradeZeroAccount.Publish(_account);
@@ -518,8 +520,9 @@ namespace QuantConnect.Brokerages.TradeZero
 
         private void PollAccount()
         {
-            var now = DateTime.UtcNow;
+            var now = UtcNow();
             var pnl = _client.GetPnl(_accountId);
+            SaveNav(pnl.AccountValue, now);
             var snapshot = _account.WithPnl(pnl, now);
             // the /account figures (buying power, margin requirement) are refreshed every 6th poll
             if (_pnlPollCount++ % 6 == 0)

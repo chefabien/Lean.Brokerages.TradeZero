@@ -70,13 +70,19 @@ Other fields: `available_cash`, `exposure`, `initial_margin`, `intraday_margin`,
 
 At connect, Lean's cash is set to `accountValue − Σ position market value`, so short-sale proceeds count as cash and Lean's total portfolio value equals TradeZero's account value. TradeZero's `availableCash` does not credit short proceeds.
 
-From the end of warm-up, each new `accountValue` (every `tradezero-poll-account-ms`) is brought into Lean: the cash is adjusted so that `Portfolio.TotalPortfolioValue` equals it. This replaces Lean's daily cash sync (07:45 ET).
+From the end of warm-up, each new `accountValue` (every `tradezero-poll-account-ms`) read between 04:15 and 20:00 ET on a trading day is brought into Lean: the cash is adjusted so that `Portfolio.TotalPortfolioValue` equals it. This replaces Lean's daily cash sync (07:45 ET).
 
-- Lean then sizes orders with the account value TradeZero's API reports, **right or wrong**. Paper's is wrong at times, mostly overnight and early pre-market (stale previous closes, positions missing from `/pnl`).
+- Lean then sizes orders with the account value TradeZero's API reports, **right or wrong**. It is wrong every night, on live too (2026-11-30: $1,192 too low on live, $16,900 on paper): TradeZero's reset leaves a stale start-of-day equity and stale previous closes until 04:00 ET, and a position can be missing from `/pnl` for a minute more. So outside 04:15 to 20:00 ET, weekends and holidays included, nothing is brought in, and the portfolio value moves with Lean's own prices. Overnight charges (borrow fees) show at 04:15.
 - Between two polls, the portfolio value moves with Lean's own prices.
 - The cash absorbs what the two sides disagree on (prices, fees, deposits): `Portfolio.Cash` is no longer the account's cash.
 - Not brought in, with one `NavSyncSkipped` warning until the next good value: an account value that is not positive, or more than 10% away from Lean's portfolio value (a large deposit or withdrawal needs a restart).
-- The first adjustment of a run, and those above 0.1%, are logged (`nav sync`).
+- The first adjustment of each session, and those above 0.1%, are logged (`nav sync`).
+
+**A start outside 04:15–20:00 ET** takes the last account value read in those hours instead of TradeZero's, for Lean's cash, then once for the portfolio value at the end of warm-up (Lean's price of a holding can differ from TradeZero's).
+
+- It is kept in `/Storage/tradezero/state-<account>.json` (a folder of the Object Store, fixed: there is no setting), written while the algorithm runs in those hours. Where `/Storage` does not exist, nothing is kept and TradeZero's value is used.
+- Not used when it is missing, unreadable, or from before the last session: TradeZero's value is, with a `NavUnverified` warning.
+- After a crash during the session, a start that night uses the value at the crash.
 
 ## Locates (hard-to-borrow shorts)
 

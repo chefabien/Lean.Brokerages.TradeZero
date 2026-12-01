@@ -147,7 +147,7 @@ namespace QuantConnect.Brokerages.TradeZero.Tests
                 new() { PositionId = "3", Symbol = "IBM", Shares = 0, Side = "Long", PriceAvg = 300m },
             };
             // 100000 - (10*250 - 10*400) = 101500
-            Assert.AreEqual(101_500m, TradeZeroBrokerage.ComputeLeanCash(pnl, positions));
+            Assert.AreEqual(101_500m, TradeZeroBrokerage.ComputeLeanCash(pnl.AccountValue, pnl, positions));
             Assert.AreEqual(-10m, positions[1].SignedShares);
             Assert.AreEqual(400m, TradeZeroBrokerage.MarkPrice(positions[1], pnl));
         }

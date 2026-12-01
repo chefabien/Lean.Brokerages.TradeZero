@@ -178,12 +178,247 @@ namespace QuantConnect.Brokerages.TradeZero.Tests
         [Test]
         public void FollowsThePolledAccountValue()
         {
-            using var h = new TradeZeroHarness();
+            using var h = new TradeZeroHarness(connect: false);
+            h.Brokerage.UtcNow = () => Now;
+            h.Brokerage.Connect();
             h.Brokerage.PollOnce(force: true);
-            Assert.IsTrue(h.Brokerage.ShouldPerformCashSync(DateTime.UtcNow));
+            Assert.IsTrue(h.Brokerage.ShouldPerformCashSync(Now));
 
-            Assert.IsTrue(h.Brokerage.PerformCashSync(_algorithm, DateTime.UtcNow, () => TimeSpan.FromMinutes(1)));
+            Assert.IsTrue(h.Brokerage.PerformCashSync(_algorithm, Now, () => TimeSpan.FromMinutes(1)));
             Assert.AreEqual(h.Brokerage.Account.AccountValue, Nav);
+        }
+
+        // ---------------------------------------------------------------- outside the trusted time
+
+        private static DateTime Et(int year, int month, int day, int hour, int minute, int second = 0)
+        {
+            return new DateTime(year, month, day, hour, minute, second).ConvertToUtc(TimeZones.NewYork);
+        }
+
+        [Test]
+        public void TheNightsAccountValuesAreNotBroughtIn()
+        {
+            // live, 2026-11-30: 108,515.41 in the evening, two wrong values after TradeZero's reset
+            _algorithm.SetCash(108_515.41m);
+            var night = new[]
+            {
+                (Et(2026, 11, 30, 21, 0, 27), 107_323.66m), (Et(2026, 12, 1, 0, 25, 3), 107_841.58m),
+                (Et(2026, 12, 1, 4, 0, 3), 108_300.58m), (Et(2026, 12, 1, 4, 14, 59), 108_300m)
+            };
+            foreach (var (at, value) in night)
+            {
+                Assert.IsFalse(_brokerage.IsNavSyncDue(Account(value, at), at.AddSeconds(1)), $"{at}");
+            }
+            Assert.AreEqual(108_515.41m, Nav);
+
+            var settled = Account(108_323.58m, Et(2026, 12, 1, 4, 15));
+            Assert.IsTrue(_brokerage.IsNavSyncDue(settled, Et(2026, 12, 1, 4, 15, 1)));
+            _brokerage.SyncNav(_algorithm, settled);
+            Assert.AreEqual(108_323.58m, Nav);
+        }
+
+        [Test]
+        public void TheTimeOfThePollCounts()
+        {
+            // read before 20:00, brought in after
+            Assert.IsTrue(_brokerage.IsNavSyncDue(Account(1_010_000m, Et(2026, 11, 30, 19, 59, 58)), Et(2026, 11, 30, 20, 0, 1)));
+            // read before 04:15, brought in after
+            Assert.IsFalse(_brokerage.IsNavSyncDue(Account(1_010_000m, Et(2026, 11, 30, 4, 14, 58)), Et(2026, 11, 30, 4, 15, 1)));
+        }
+
+        // a short of 10 AAPL opened on tz-mock (proceeds at `price`), then the brokerage restarted at `at` with its store
+        private static TradeZeroHarness RestartedWithAShort(TradeZeroNavStore store, Func<DateTime> clock, out decimal price)
+        {
+            string key;
+            using (var first = new TradeZeroHarness("short_htb", connect: false))
+            {
+                key = first.Key;
+                first.Brokerage.NavStore = new TradeZeroNavStore("/does-not-exist/tradezero");
+                first.Brokerage.Connect();
+                price = TzMock.Price(key, "AAPL");
+                var order = new MarketOrder(TradeZeroHarness.Equity("AAPL"), -10, Now);
+                Assert.IsTrue(first.Place(order));
+                first.WaitForStatus(order, OrderStatus.Filled);
+            }
+            var h = new TradeZeroHarness(null, key: key, connect: false);
+            h.Brokerage.UtcNow = clock;
+            h.Brokerage.NavStore = store;
+            h.Brokerage.Connect();
+            return h;
+        }
+
+        private static TradeZeroNavStore TemporaryStore(out string root)
+        {
+            root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"tz-nav-{Guid.NewGuid():N}");
+            System.IO.Directory.CreateDirectory(root);
+            return new TradeZeroNavStore(System.IO.Path.Combine(root, "tradezero"));
+        }
+
+        private static IEnumerable<TestCaseData> NightStarts()
+        {
+            yield return new TestCaseData(Et(2026, 11, 30, 20, 6), Et(2026, 11, 30, 19, 59, 55)).SetName("StartInTheEvening");
+            yield return new TestCaseData(Et(2026, 12, 1, 3, 33), Et(2026, 11, 30, 19, 59, 55)).SetName("StartInTheNight");
+            yield return new TestCaseData(Et(2026, 12, 1, 4, 14), Et(2026, 11, 30, 19, 59, 55)).SetName("StartBeforeTheValueSettled");
+            yield return new TestCaseData(Et(2026, 11, 29, 20, 5), Et(2026, 11, 27, 19, 59, 55)).SetName("StartOnSunday");
+        }
+
+        [TestCaseSource(nameof(NightStarts))]
+        public void AStartOutsideTheTrustedTimeUsesTheSavedValue(DateTime start, DateTime saved)
+        {
+            var store = TemporaryStore(out var root);
+            try
+            {
+                var now = start;
+                store.Save("OTHER", 1m, saved); // another account's file is not read
+                using var h = RestartedWithAShort(store, () => now, out var price);
+                store.Save(h.Brokerage.AccountId, 998_000m, saved);
+
+                // cash = saved value - positions, so that Lean's value is the saved one
+                Assert.AreEqual(998_000m + 10 * price, h.Brokerage.GetCashBalance().Single().Amount);
+                Assert.IsFalse(h.Messages.Any(m => m.Code == "NavUnverified"));
+
+                // after warm-up, Lean's value (it prices the short on its own) is brought to the saved one, once
+                _algorithm.SetCash(1_005_000m);
+                h.Brokerage.PollOnce(force: true);
+                Assert.IsTrue(h.Brokerage.ShouldPerformCashSync(now));
+                Assert.IsTrue(h.Brokerage.PerformCashSync(_algorithm, now, () => TimeSpan.FromMinutes(1)));
+                Assert.AreEqual(998_000m, Nav);
+                h.Brokerage.PollOnce(force: true);
+                Assert.IsFalse(h.Brokerage.ShouldPerformCashSync(now));
+
+                // the night's polls did not replace the saved value
+                Assert.IsTrue(store.TryLoad(h.Brokerage.AccountId, DateTime.MinValue, out var kept, out _, out _));
+                Assert.AreEqual(998_000m, kept);
+            }
+            finally
+            {
+                System.IO.Directory.Delete(root, true);
+            }
+        }
+
+        [Test]
+        public void WarmUpEndingInTheTrustedTimeTakesTheNewValue()
+        {
+            var store = TemporaryStore(out var root);
+            try
+            {
+                var now = Et(2026, 12, 1, 4, 10);
+                using var h = RestartedWithAShort(store, () => now, out _);
+                store.Save(h.Brokerage.AccountId, 998_000m, Et(2026, 11, 30, 19, 59));
+                h.Brokerage.GetCashBalance();
+
+                now = Et(2026, 12, 1, 4, 18);
+                h.Brokerage.PollOnce(force: true);
+                Assert.IsTrue(h.Brokerage.ShouldPerformCashSync(now));
+                h.Brokerage.PerformCashSync(_algorithm, now, () => TimeSpan.FromMinutes(1));
+                Assert.AreEqual(h.Brokerage.Account.AccountValue, Nav);
+                Assert.AreNotEqual(998_000m, Nav);
+
+                // and the saved value is not used any more
+                Assert.IsFalse(h.Brokerage.ShouldPerformCashSync(Et(2026, 12, 1, 20, 1)));
+            }
+            finally
+            {
+                System.IO.Directory.Delete(root, true);
+            }
+        }
+
+        [Test]
+        public void AStartInTheTrustedTimeIgnoresTheSavedValue()
+        {
+            var store = TemporaryStore(out var root);
+            try
+            {
+                using var h = RestartedWithAShort(store, () => Now, out var price);
+                store.Save(h.Brokerage.AccountId, 998_000m, Now.AddMinutes(-1));
+                Assert.AreEqual(1_000_000m + 10 * price, h.Brokerage.GetCashBalance().Single().Amount);
+                Assert.IsFalse(h.Messages.Any(m => m.Code == "NavUnverified"));
+            }
+            finally
+            {
+                System.IO.Directory.Delete(root, true);
+            }
+        }
+
+        [Test]
+        public void WithoutAUsableSavedValueTradeZerosIsUsedWithAWarning()
+        {
+            var store = TemporaryStore(out var root);
+            try
+            {
+                var now = Et(2026, 11, 30, 20, 6);
+                using var h = RestartedWithAShort(store, () => now, out var price);
+                // last week's
+                store.Save(h.Brokerage.AccountId, 998_000m, Et(2026, 11, 27, 19, 59));
+                Assert.AreEqual(1_000_000m + 10 * price, h.Brokerage.GetCashBalance().Single().Amount);
+                Assert.AreEqual(1, h.Messages.Count(m => m.Code == "NavUnverified" && m.Type == BrokerageMessageType.Warning));
+                h.Brokerage.PollOnce(force: true);
+                Assert.IsFalse(h.Brokerage.ShouldPerformCashSync(now));
+            }
+            finally
+            {
+                System.IO.Directory.Delete(root, true);
+            }
+        }
+
+        [Test]
+        public void WithoutStorageTradeZerosIsUsed()
+        {
+            var now = Et(2026, 11, 30, 20, 6);
+            using var h = RestartedWithAShort(new TradeZeroNavStore("/does-not-exist/tradezero"), () => now, out var price);
+            Assert.AreEqual(1_000_000m + 10 * price, h.Brokerage.GetCashBalance().Single().Amount);
+            Assert.IsFalse(h.Messages.Any(m => m.Code == "NavUnverified"));
+        }
+
+        [Test]
+        public void ThePollsSaveTrustedValuesOnly()
+        {
+            var store = TemporaryStore(out var root);
+            try
+            {
+                var now = Et(2026, 12, 1, 4, 14, 50);
+                using var h = new TradeZeroHarness(connect: false);
+                h.Brokerage.UtcNow = () => now;
+                h.Brokerage.NavStore = store;
+                h.Brokerage.Connect();
+                h.Brokerage.PollOnce(force: true);
+                Assert.IsFalse(System.IO.File.Exists(store.FilePath(h.Brokerage.AccountId)));
+
+                now = Et(2026, 12, 1, 4, 15);
+                h.Brokerage.PollOnce(force: true);
+                Assert.IsTrue(store.TryLoad(h.Brokerage.AccountId, now, out var value, out var savedUtc, out _));
+                Assert.AreEqual(h.Brokerage.Account.AccountValue, value);
+                Assert.AreEqual(now, savedUtc);
+            }
+            finally
+            {
+                System.IO.Directory.Delete(root, true);
+            }
+        }
+
+        [Test]
+        public void AFailedSaveIsNotAPollingFailure()
+        {
+            var store = TemporaryStore(out var root);
+            try
+            {
+                // a file where the folder should be
+                System.IO.File.WriteAllText(System.IO.Path.Combine(root, "tradezero"), "");
+                using var h = new TradeZeroHarness(connect: false);
+                h.Brokerage.UtcNow = () => Now;
+                h.Brokerage.NavStore = store;
+                h.Brokerage.Connect();
+                for (var i = 0; i < 5; i++)
+                {
+                    h.Brokerage.PollOnce(force: true);
+                }
+                Assert.IsTrue(h.Brokerage.IsConnected);
+                Assert.AreEqual(Now, h.Brokerage.Account.PnlUpdatedUtc);
+            }
+            finally
+            {
+                System.IO.Directory.Delete(root, true);
+            }
         }
     }
 }
