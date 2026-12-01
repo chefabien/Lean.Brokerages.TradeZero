@@ -104,7 +104,11 @@ namespace QuantConnect.Brokerages.TradeZero.Api
         /// </summary>
         internal static readonly TimeSpan KeysProvenFor = TimeSpan.FromMinutes(1);
 
+        /// <summary>Longest server reason put in an exception message</summary>
+        private const int MaxReasonLength = 300;
+
         private readonly HttpClient _http;
+        private readonly string[] _secrets;
         private readonly Dictionary<string, RateGate> _gates;
         // DateTime.UtcNow ticks of the last 2xx answer, 0 before the first
         private long _lastSuccessTicks;
@@ -125,6 +129,7 @@ namespace QuantConnect.Brokerages.TradeZero.Api
             {
                 throw new ArgumentException("TradeZero API key id and secret are required");
             }
+            _secrets = new[] { keyId, secret };
             BaseUrl = new Uri(string.IsNullOrWhiteSpace(baseUrl) ? DefaultBaseUrl : baseUrl.TrimEnd('/') + "/");
 
             var handler = new TradeZeroLoggingHandler(apiLogger ?? TradeZeroApiLogger.Disabled,
@@ -426,8 +431,28 @@ namespace QuantConnect.Brokerages.TradeZero.Api
                         && !SucceededWithin(KeysProvenFor)
                     ? " (TradeZero answers a bare 404 for missing/invalid API keys)"
                     : string.Empty;
-                throw new TradeZeroApiException($"{what}: HTTP {(int)status}{hint}", status, body, isOutcomeUnknown: false);
+                var reason = hint.Length == 0 ? Reason(status, body) : string.Empty;
+                throw new TradeZeroApiException($"{what}: HTTP {(int)status}{hint}{reason}", status, body, isOutcomeUnknown: false);
             }
+        }
+
+        /// <summary>
+        /// TradeZero's own reason for refusing a request, for the exception message and so Lean's log: one
+        /// line, cut to a readable length, without the API keys. Empty when there is none.
+        /// </summary>
+        private string Reason(HttpStatusCode status, string body)
+        {
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return string.Empty;
+            }
+            var text = new TradeZeroApiException(string.Empty, status, body, isOutcomeUnknown: false).ServerMessage;
+            foreach (var secret in _secrets)
+            {
+                text = text.Replace(secret, "***", StringComparison.Ordinal);
+            }
+            text = string.Join(" ", text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries));
+            return text.Length > MaxReasonLength ? $": {text[..MaxReasonLength]}..." : $": {text}";
         }
 
         private bool SucceededWithin(TimeSpan window)

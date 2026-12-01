@@ -144,6 +144,30 @@ namespace QuantConnect.Brokerages.TradeZero.Tests
             StringAssert.DoesNotContain(hint, afterSuccess.Message);
         }
 
+        [TestCase("{\"statusCode\":\"BadRequest\",\"message\":\"CancelOrderWithResponse\",\"detail\":\"We do not allow the cancelation of orders placed through one of our UIs in the API.\"}",
+            "DELETE order: HTTP 400: CancelOrderWithResponse: We do not allow the cancelation of orders placed through one of our UIs in the API.")]
+        [TestCase("- at '/symbol': 'AA PL' does not match pattern\n- at '/side': bad\n",
+            "DELETE order: HTTP 400: - at '/symbol': 'AA PL' does not match pattern - at '/side': bad")]
+        [TestCase("{}", "DELETE order: HTTP 400: {}")]
+        [TestCase("", "DELETE order: HTTP 400")]
+        public void RefusalsCarryTheServersReason(string body, string expected)
+        {
+            var transport = new FakeTransport(_ => (HttpStatusCode.BadRequest, body));
+            using var client = new TradeZeroRestClient("http://example.test", KeyId, Secret, TradeZeroApiLogger.Disabled, transport: transport);
+            Assert.AreEqual(expected, Assert.Throws<TradeZeroApiException>(() => client.CancelOrder("TZP1", "LN1.1.1")).Message);
+        }
+
+        [Test]
+        public void RefusalReasonsAreCutAndHideTheKeys()
+        {
+            var transport = new FakeTransport(_ => (HttpStatusCode.BadRequest, $"key {KeyId} secret {Secret} " + new string('x', 1_000)));
+            using var client = new TradeZeroRestClient("http://example.test", KeyId, Secret, TradeZeroApiLogger.Disabled, transport: transport);
+            var message = Assert.Throws<TradeZeroApiException>(() => client.CancelOrder("TZP1", "LN1.1.1")).Message;
+            StringAssert.StartsWith("DELETE order: HTTP 400: key *** secret *** xxx", message);
+            StringAssert.EndsWith("...", message);
+            Assert.Less(message.Length, 350);
+        }
+
         [Test]
         public void RotatesLargeFiles()
         {
