@@ -341,6 +341,20 @@ namespace QuantConnect.Brokerages.TradeZero.Tests
             Assert.IsTrue(h.Place(order));
             h.WaitForStatus(order, OrderStatus.Invalid);
             StringAssert.Contains("R100", h.EventsFor(order).Last().Message);
+            // refused from PendingNew: TradeZero never accepted it, so Lean never saw Submitted
+            Assert.IsFalse(h.EventsFor(order).Any(e => e.Status == OrderStatus.Submitted));
+        }
+
+        [Test]
+        public void SubmittedWaitsForTradeZeroToAcceptTheOrder()
+        {
+            using var h = new TradeZeroHarness();
+            var price = TzMock.Price(h.Key, "AAPL");
+            var order = new LimitOrder(Aapl, 10, Math.Round(price / 2, 2), Now);
+            Assert.IsTrue(h.Place(order));
+            h.WaitForStatus(order, OrderStatus.Submitted);
+            var submitted = h.EventsFor(order).Single();
+            Assert.AreEqual("TradeZero order accepted (New)", submitted.Message);
         }
 
         // A POST /order whose outcome is unknown is looked up 3 times; each GetOrder is tried 3 times (2 retries),
@@ -356,9 +370,11 @@ namespace QuantConnect.Brokerages.TradeZero.Tests
             var order = new MarketOrder(Aapl, 10, Now);
             Assert.IsTrue(h.Place(order));
             Assert.IsTrue(h.Messages.Any(m => m.Code == "OrderUnconfirmed"));
-            Assert.AreEqual(OrderStatus.Submitted, h.EventsFor(order).First().Status);
 
             h.WaitForStatus(order, OrderStatus.Filled);
+            // Submitted once the polling found the order at TradeZero, before its fill
+            Assert.AreEqual(OrderStatus.Submitted, h.EventsFor(order).First().Status);
+            StringAssert.StartsWith("TradeZero order accepted", h.EventsFor(order).First().Message);
             Assert.AreEqual(10m, h.FilledQuantity(order));
             Assert.AreEqual(10m, h.Holdings("AAPL"));
             Assert.AreEqual(1, order.BrokerId.Count);

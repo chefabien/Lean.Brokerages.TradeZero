@@ -70,10 +70,23 @@ namespace QuantConnect.Brokerages.TradeZero.Api
         /// True if the status is final: the order will never change again.
         /// <see cref="DoneForDay"/> is not final: TradeZero parks a working order at the end of the session and
         /// brings it back as New at the next one (paper, a GTC_Plus limit: DoneForDay after 20:00 ET, New at 04:00 ET).
+        /// It can also come back Rejected: paper refused every parked order at 04:00 ET from 2026-12-11 (R54, R80).
         /// </summary>
         public static bool IsTerminal(string status)
         {
             return status == Filled || status == Canceled || status == Rejected || status == Expired;
+        }
+
+        /// <summary>
+        /// True if TradeZero has taken the order: it is working (or parked, or done working) at the broker.
+        /// PendingNew is not: TradeZero answers the POST with it, then refuses some orders a second or so later
+        /// (R54 route unreachable, R80 stop limits refused at that hour: always from PendingNew on paper).
+        /// An accepted order can still be refused later (S02, a halted symbol, often comes after New).
+        /// </summary>
+        public static bool IsAccepted(string status)
+        {
+            return status == New || status == Accepted || status == PartiallyFilled || status == PendingCancel ||
+                status == PendingReplace || status == Filled || status == DoneForDay;
         }
     }
 

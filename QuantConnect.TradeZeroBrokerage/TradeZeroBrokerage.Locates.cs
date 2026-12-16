@@ -60,6 +60,8 @@ namespace QuantConnect.Brokerages.TradeZero
             Func<TradeZeroLocateQuote, TradeZeroLocateOffer> handler)
         {
             tracked.AwaitingLocate = true;
+            // Submitted now, before TradeZero has seen the order, so that Lean lets the algorithm cancel it meanwhile
+            tracked.SubmittedReported = true;
             tracked.LocateCancel = new CancellationTokenSource();
             _ordersByLeanId[tracked.LeanOrderId] = tracked;
             _apiLogger.LogEvent("lean", "awaiting locate", new { leanOrderId = tracked.LeanOrderId, symbol = tracked.Ticker, shortQuantity, handler = handler != null });

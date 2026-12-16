@@ -64,6 +64,11 @@ namespace QuantConnect.Brokerages.TradeZero
             public bool CrossesZero;
             public bool Done;
             public bool FirstFillCharged;
+            /// <summary>
+            /// Lean has been told Submitted: once TradeZero accepted the first leg (<see cref="TzOrderStatus.IsAccepted"/>),
+            /// or when the order started waiting for a locate. Set from the start on an adopted order (Lean has it open).
+            /// </summary>
+            public bool SubmittedReported;
             public int NextSequence = 1;
             /// <summary>Waiting for the locate workflow: nothing has been sent to the broker yet</summary>
             public bool AwaitingLocate;
@@ -210,7 +215,8 @@ namespace QuantConnect.Brokerages.TradeZero
                     {
                         order.BrokerId.Add(result.Leg.ClientOrderId);
                     }
-                    OnOrderEvent(new OrderEvent(order, DateTime.UtcNow, OrderFee.Zero, result.Message ?? "TradeZero order submitted") { Status = OrderStatus.Submitted });
+                    // Submitted waits for TradeZero to accept the order (ApplyLegUpdate): the POST answers PendingNew,
+                    // and an order refused a second later then goes from New to Invalid, never through Submitted
                     if (result.Row != null)
                     {
                         ApplyLegUpdate(tracked, result.Leg, result.Row);
@@ -529,6 +535,13 @@ namespace QuantConnect.Brokerages.TradeZero
                 _apiLogger.LogEvent("lean", "submit confirmed", new { leanOrderId = tracked.LeanOrderId, clientOrderId = leg.ClientOrderId, status = row.OrderStatus });
             }
 
+            // before any fill: Lean sees Submitted, then the fills
+            if (!tracked.SubmittedReported && !tracked.Done && (row.Executed > 0 || TzOrderStatus.IsAccepted(row.OrderStatus)))
+            {
+                tracked.SubmittedReported = true;
+                EmitEvent(tracked, OrderStatus.Submitted, null, $"TradeZero order accepted ({row.OrderStatus})");
+            }
+
             if (row.Executed > leg.Executed && !tracked.Done)
             {
                 var quantity = row.Executed - leg.Executed;
@@ -825,7 +838,8 @@ namespace QuantConnect.Brokerages.TradeZero
                 TotalQuantity = leanOrder.AbsoluteQuantity,
                 // a later replacement leg uses the same side/openClose as this order
                 NextSequence = 1,
-                FirstFillCharged = true
+                FirstFillCharged = true,
+                SubmittedReported = true
             };
             var openClose = row.OpenClose == TzValues.Close ? TzValues.Close : TzValues.Open;
             var leg = new Leg
